@@ -1,5 +1,6 @@
 package com.s5spp.tester.protocol
 
+import java.util.Calendar
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
@@ -31,7 +32,12 @@ object S5Protocol {
     const val MAX_VALID_AUX_EXCLUSIVE = 1_000L
 
     const val FRAME_DELIMITER: Byte = 0xC0.toByte()
-    const val STATUS_FRAME_LENGTH = 64
+    const val SLIP_ESC: Byte = 0xDB.toByte()
+    const val SLIP_ESC_END: Byte = 0xDC.toByte()
+    const val SLIP_ESC_ESC: Byte = 0xDD.toByte()
+
+    // Unescaped status frame size (wire header 02 45 00 02 01 64 DB DC ... C0 decodes to 69 bytes)
+    const val STATUS_FRAME_LENGTH = 69
 
     val STATUS_HEADER = byteArrayOf(
         0x02, 0x45, 0x00, 0x02, 0x01, 0x64
@@ -40,13 +46,21 @@ object S5Protocol {
     val KEEPALIVE_FRAME = byteArrayOf(0xFF.toByte(), 0xC0.toByte())
 
     // Chapter 3: Stop (CMD 5B)
-    val STOP_COMMAND = byteArrayOf(
-        0x13, 0x07, 0x00, 0x01, 0x02, 0x5B, 0x40, 0xC0.toByte()
+    val STOP_COMMAND = encodeSlipFrame(
+        byteArrayOf(0x13, 0x07, 0x00, 0x01, 0x02, 0x5B, 0x40)
     )
 
-    // Chapter 3: Measure (CMD 69, arg 02)
-    val MEASURE_COMMAND = byteArrayOf(
-        0x13, 0x08, 0x00, 0x01, 0x02, 0x69, 0x40, 0x02, 0xC0.toByte()
+    // Chapter 3 & verified capture: Measure prep/done (CMD 99) and Measure (CMD 69, arg 02)
+    val MEASURE_PREP_MODE_01 = encodeSlipFrame(
+        byteArrayOf(0x13, 0x0B, 0x00, 0x01, 0x02, 0x99.toByte(), 0x40, 0x01, 0x01, 0x02, 0x01)
+    )
+
+    val MEASURE_DONE_MODE_02 = encodeSlipFrame(
+        byteArrayOf(0x13, 0x0B, 0x00, 0x01, 0x02, 0x99.toByte(), 0x40, 0x02, 0x01, 0x02, 0x01)
+    )
+
+    val MEASURE_COMMAND = encodeSlipFrame(
+        byteArrayOf(0x13, 0x08, 0x00, 0x01, 0x02, 0x69, 0x40, 0x02)
     )
 
     // Chapter 4 Step 2: Handshake frames (3 frames)
@@ -62,14 +76,28 @@ object S5Protocol {
         val frame: ByteArray
     )
 
-    // Chapter 4 Step 3: Initialization sequence (14 frames, exact bytes)
-    val INIT_COMMANDS: List<InitCommand> = listOf(
+    fun buildInitDateCommand(calendar: Calendar = Calendar.getInstance()): ByteArray {
+        val year = calendar.get(Calendar.YEAR)
+        val month = calendar.get(Calendar.MONTH) + 1
+        val day = calendar.get(Calendar.DAY_OF_MONTH)
+        val payload = byteArrayOf(
+            0x13, 0x0B, 0x00, 0x01, 0x02, 0xBF.toByte(), 0x40,
+            (year and 0xFF).toByte(),
+            ((year ushr 8) and 0xFF).toByte(),
+            (month and 0xFF).toByte(),
+            (day and 0xFF).toByte()
+        )
+        return encodeSlipFrame(payload)
+    }
+
+    // Chapter 4 Step 3: Initialization sequence (14 frames; BF uses current date)
+    fun buildInitCommands(calendar: Calendar = Calendar.getInstance()): List<InitCommand> = listOf(
         InitCommand("A0", 0xA0, hexToBytes("13 09 00 01 02 A0 40 64 00 C0")),
         InitCommand("A1", 0xA1, hexToBytes("13 0B 00 01 02 A1 40 EF 3D 76 09 C0")),
         InitCommand("5B", 0x5B, hexToBytes("13 07 00 01 02 5B 40 C0")),
         InitCommand("AB", 0xAB, hexToBytes("13 07 00 01 02 AB 40 C0")),
         InitCommand("A2", 0xA2, hexToBytes("13 07 00 01 02 A2 40 C0")),
-        InitCommand("BF", 0xBF, hexToBytes("13 0B 00 01 02 BF 40 EA 07 0C 08 C0")),
+        InitCommand("BF", 0xBF, buildInitDateCommand(calendar)),
         InitCommand("E4", 0xE4, hexToBytes("13 08 00 01 02 E4 40 02 C0")),
         InitCommand("AD", 0xAD, hexToBytes("13 07 00 01 02 AD 40 C0")),
         InitCommand("68", 0x68, hexToBytes("13 08 00 01 02 68 40 05 C0")),
@@ -88,6 +116,57 @@ object S5Protocol {
         return durationMs.coerceIn(MIN_SLEW_DURATION_MS, MAX_SLEW_DURATION_MS)
     }
 
+    fun encodeSlipFrame(payloadWithoutC0: ByteArray): ByteArray {
+        val out = ArrayList<Byte>(payloadWithoutC0.size + 4)
+        for (b in payloadWithoutC0) {
+            when (b) {
+                FRAME_DELIMITER -> {
+                    out.add(SLIP_ESC)
+                    out.add(SLIP_ESC_END)
+                }
+                SLIP_ESC -> {
+                    out.add(SLIP_ESC)
+                    out.add(SLIP_ESC_ESC)
+                }
+                else -> out.add(b)
+            }
+        }
+        out.add(FRAME_DELIMITER)
+        return out.toByteArray()
+    }
+
+    fun unescapeSlipBody(escapedBodyWithoutC0: ByteArray): Pair<ByteArray, Boolean> {
+        val out = ArrayList<Byte>(escapedBodyWithoutC0.size)
+        var malformed = false
+        var i = 0
+        while (i < escapedBodyWithoutC0.size) {
+            val b = escapedBodyWithoutC0[i]
+            if (b == SLIP_ESC) {
+                if (i + 1 < escapedBodyWithoutC0.size) {
+                    when (escapedBodyWithoutC0[i + 1]) {
+                        SLIP_ESC_END -> {
+                            out.add(FRAME_DELIMITER)
+                            i += 2
+                            continue
+                        }
+                        SLIP_ESC_ESC -> {
+                            out.add(SLIP_ESC)
+                            i += 2
+                            continue
+                        }
+                    }
+                }
+                malformed = true
+                out.add(b)
+                i++
+            } else {
+                out.add(b)
+                i++
+            }
+        }
+        return Pair(out.toByteArray(), malformed)
+    }
+
     /**
      * Chapter 3 & 7: Slew start (CMD 73).
      * Args: int32 LE hSpeed, int32 LE vSpeed, int32 LE 0x00000802.
@@ -95,10 +174,11 @@ object S5Protocol {
     fun buildDriveCommand(hSpeed: Int, vSpeed: Int): ByteArray {
         val safeH = clampSpeed(hSpeed)
         val safeV = clampSpeed(vSpeed)
-        return byteArrayOf(0x13, 0x13, 0x00, 0x01, 0x02, 0x73, 0x40) +
+        val payload = byteArrayOf(0x13, 0x13, 0x00, 0x01, 0x02, 0x73, 0x40) +
             le32(safeH) +
             le32(safeV) +
-            byteArrayOf(0x02, 0x08, 0x00, 0x00, 0xC0.toByte())
+            byteArrayOf(0x02, 0x08, 0x00, 0x00)
+        return encodeSlipFrame(payload)
     }
 
     fun le32(value: Int): ByteArray {
@@ -209,9 +289,10 @@ sealed class ParsedPacket {
 }
 
 /**
- * Buffers incoming SPP bytes and extracts:
- * 1) Fixed 64-byte status frames starting with 02 45 00 02 01 64 (never split on internal 0xC0)
- * 2) 0xC0-delimited protocol messages
+ * Buffers incoming SPP bytes, splits on 0xC0 (SLIP END), unescapes DB DC -> C0 and DB DD -> DB,
+ * and classifies:
+ * 1) 69-byte unescaped status frames starting with 02 45 00 02 01 64
+ * 2) All other SLIP-decoded protocol messages (with trailing 0xC0 appended for ACK/log uniformity)
  */
 class S5StreamParser {
     private var buffer = ByteArray(0)
@@ -230,43 +311,39 @@ class S5StreamParser {
 
         val out = ArrayList<ParsedPacket>()
         while (buffer.isNotEmpty()) {
-            val statusIdx = indexOfHeader(buffer, S5Protocol.STATUS_HEADER)
             val c0Idx = indexOfByte(buffer, S5Protocol.FRAME_DELIMITER)
-
-            if (statusIdx == 0) {
-                if (buffer.size < S5Protocol.STATUS_FRAME_LENGTH) {
-                    // Wait for all 64 bytes of this status frame before checking 0xC0 inside payload
-                    break
+            if (c0Idx < 0) {
+                if (buffer.size > maxBufferBytes) {
+                    val dropLen = buffer.size - 1024
+                    val dropped = buffer.copyOfRange(0, dropLen)
+                    buffer = buffer.copyOfRange(dropLen, buffer.size)
+                    out.add(ParsedPacket.UnframedNoise(dropped))
                 }
-                val frame = buffer.copyOfRange(0, S5Protocol.STATUS_FRAME_LENGTH)
-                buffer = buffer.copyOfRange(S5Protocol.STATUS_FRAME_LENGTH, buffer.size)
-                out.add(ParsedPacket.StatusFrame(frame))
+                break
+            }
+
+            val escapedBody = buffer.copyOfRange(0, c0Idx)
+            buffer = buffer.copyOfRange(c0Idx + 1, buffer.size)
+            if (escapedBody.isEmpty()) {
                 continue
             }
 
-            if (c0Idx >= 0 && (statusIdx < 0 || c0Idx < statusIdx)) {
-                val frame = buffer.copyOfRange(0, c0Idx + 1)
-                buffer = buffer.copyOfRange(c0Idx + 1, buffer.size)
-                out.add(ParsedPacket.DelimitedMessage(frame))
+            val (unescaped, malformed) = S5Protocol.unescapeSlipBody(escapedBody)
+            if (malformed) {
+                out.add(ParsedPacket.UnframedNoise(unescaped))
                 continue
             }
 
-            if (statusIdx > 0) {
-                // Leading bytes before a 64-byte status header with no 0xC0 delimiter
-                val noise = buffer.copyOfRange(0, statusIdx)
-                buffer = buffer.copyOfRange(statusIdx, buffer.size)
-                out.add(ParsedPacket.UnframedNoise(noise))
-                continue
+            if (unescaped.size == S5Protocol.STATUS_FRAME_LENGTH &&
+                startsWith(unescaped, S5Protocol.STATUS_HEADER)
+            ) {
+                out.add(ParsedPacket.StatusFrame(unescaped))
+            } else {
+                val frameWithDelimiter = ByteArray(unescaped.size + 1)
+                System.arraycopy(unescaped, 0, frameWithDelimiter, 0, unescaped.size)
+                frameWithDelimiter[unescaped.size] = S5Protocol.FRAME_DELIMITER
+                out.add(ParsedPacket.DelimitedMessage(frameWithDelimiter))
             }
-
-            // Neither STATUS_HEADER nor 0xC0 found yet
-            if (buffer.size > maxBufferBytes) {
-                val dropLen = buffer.size - 1024
-                val dropped = buffer.copyOfRange(0, dropLen)
-                buffer = buffer.copyOfRange(dropLen, buffer.size)
-                out.add(ParsedPacket.UnframedNoise(dropped))
-            }
-            break
         }
         return out
     }
@@ -278,25 +355,18 @@ class S5StreamParser {
         return -1
     }
 
-    private fun indexOfHeader(data: ByteArray, header: ByteArray): Int {
-        if (data.size < header.size) return -1
-        val limit = data.size - header.size
-        for (i in 0..limit) {
-            var matched = true
-            for (j in header.indices) {
-                if (data[i + j] != header[j]) {
-                    matched = false
-                    break
-                }
-            }
-            if (matched) return i
+    private fun startsWith(data: ByteArray, prefix: ByteArray): Boolean {
+        if (data.size < prefix.size) return false
+        for (i in prefix.indices) {
+            if (data[i] != prefix[i]) return false
         }
-        return -1
+        return true
     }
 }
 
 data class S5StatusSnapshot(
     val seq: Int,
+    val statusFlags: Int,
     val currentHaRaw: Int?,
     val currentVaRaw: Int?,
     val angleAccepted: Boolean,
@@ -310,7 +380,7 @@ data class S5StatusSnapshot(
 )
 
 /**
- * Stateful parser for 64-byte S5 status frames:
+ * Stateful parser for SLIP-unescaped 69-byte S5 status frames:
  * - Filters frames where HA or VA jumps by >= 40,000,000 from previous accepted value
  * - Validates distance (1..2,000,000) and aux (< 1000) and detects changes
  */
@@ -344,18 +414,30 @@ class S5StatusTracker {
         hasValidMeasurement = false
     }
 
+    /**
+     * Resets the angle baseline cleanly after init CMD A0 switches angle resolution (1e-4 -> 1e-6 gon).
+     */
+    fun resetAngleBaseline() {
+        lastAcceptedHa = null
+        lastAcceptedVa = null
+        pendingCandidateHa = null
+        pendingCandidateVa = null
+        pendingCandidateCount = 0
+    }
+
     fun processStatusFrame(frame: ByteArray): S5StatusSnapshot {
         require(frame.size == S5Protocol.STATUS_FRAME_LENGTH) {
-            "Expected 64-byte status frame, got ${frame.size}"
+            "Expected 69-byte unescaped status frame, got ${frame.size}"
         }
 
-        val seq = frame[8].toInt() and 0xFF
-        val measHa = S5Protocol.readInt32Le(frame, 23)
-        val measVa = S5Protocol.readInt32Le(frame, 27)
-        val curHa = S5Protocol.readInt32Le(frame, 31)
-        val curVa = S5Protocol.readInt32Le(frame, 35)
-        val distRaw = S5Protocol.readUInt32Le(frame, 55)
-        val auxVal = S5Protocol.readUInt32Le(frame, 59)
+        val seq = frame[7].toInt() and 0xFF
+        val statusFlags = ((frame[13].toInt() and 0xFF) shl 8) or (frame[14].toInt() and 0xFF)
+        val measHa = S5Protocol.readInt32Le(frame, 22)
+        val measVa = S5Protocol.readInt32Le(frame, 26)
+        val curHa = S5Protocol.readInt32Le(frame, 30)
+        val curVa = S5Protocol.readInt32Le(frame, 34)
+        val distRaw = S5Protocol.readUInt32Le(frame, 54)
+        val auxVal = S5Protocol.readUInt32Le(frame, 58)
 
         val prevHa = lastAcceptedHa
         val prevVa = lastAcceptedVa
@@ -408,6 +490,7 @@ class S5StatusTracker {
         if (validMeas) {
             if (!hasValidMeasurement ||
                 measHa != lastMeasHa ||
+                measVa != lastMeasVa ||
                 distRaw != lastMeasDist ||
                 auxVal != lastMeasAux
             ) {
@@ -422,6 +505,7 @@ class S5StatusTracker {
 
         return S5StatusSnapshot(
             seq = seq,
+            statusFlags = statusFlags,
             currentHaRaw = lastAcceptedHa,
             currentVaRaw = lastAcceptedVa,
             angleAccepted = angleAccepted,

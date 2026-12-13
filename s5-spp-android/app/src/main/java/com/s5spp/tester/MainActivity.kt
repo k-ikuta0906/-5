@@ -47,6 +47,7 @@ class MainActivity : Activity(), S5BluetoothClient.Listener {
     private val logEntries = ArrayList<LogEntry>(256)
     private var showPeriodicLogs = true
     private var awaitingMeasurement = false
+    private var sawActiveEdmUi = false
 
     // Header & Permission Views
     private lateinit var phaseText: TextView
@@ -158,6 +159,7 @@ class MainActivity : Activity(), S5BluetoothClient.Listener {
         phaseText.setTextColor(Color.parseColor(fgColor))
         if (phase == ConnectionPhase.DISCONNECTED) {
             awaitingMeasurement = false
+            sawActiveEdmUi = false
             deviceInfoText.visibility = View.GONE
         }
         updateButtonStates(phase)
@@ -176,8 +178,15 @@ class MainActivity : Activity(), S5BluetoothClient.Listener {
             curVaText.text = "鉛直角 (VA): ${S5Protocol.formatGon(va)}  (raw: $va)"
         }
         val angleFilterNote = if (snapshot.angleAccepted) "採用" else "飛び破棄"
+        val stHex = "%04X".format(Locale.US, snapshot.statusFlags)
         statusMetaText.text =
-            "状態seq: #${snapshot.seq} | 判定: $angleFilterNote | 飛び破棄累計: ${snapshot.discardedAngleCount}回"
+            "状態seq: #${snapshot.seq} | st=$stHex | 判定: $angleFilterNote | 飛び破棄累計: ${snapshot.discardedAngleCount}回"
+
+        if (awaitingMeasurement && (snapshot.statusFlags and 0xFF00) == 0x0300) {
+            sawActiveEdmUi = true
+        }
+        val finishedByStatus = awaitingMeasurement && sawActiveEdmUi &&
+            (snapshot.statusFlags and 0xFF00) != 0x0300
 
         if (snapshot.measurementValid) {
             val d = snapshot.measuredDistRaw
@@ -188,9 +197,10 @@ class MainActivity : Activity(), S5BluetoothClient.Listener {
             measAnglesText.text =
                 "測距時 HA: ${S5Protocol.formatGon(snapshot.measuredHaRaw)}  /  VA: ${S5Protocol.formatGon(snapshot.measuredVaRaw)}"
 
-            if (snapshot.measurementUpdated) {
+            if (snapshot.measurementUpdated || finishedByStatus) {
                 if (awaitingMeasurement) {
                     awaitingMeasurement = false
+                    sawActiveEdmUi = false
                     measBadgeText.text = "新規測距結果を受信しました"
                     measBadgeText.background = roundedBox("#DCFCE7", "#86EFAC", 6)
                     measBadgeText.setTextColor(Color.parseColor("#166534"))
@@ -343,14 +353,15 @@ class MainActivity : Activity(), S5BluetoothClient.Listener {
         AlertDialog.Builder(this)
             .setTitle("安全確認 — 測距開始 (CMD 69)")
             .setMessage(
-                "測距コマンド (13 08 00 01 02 69 40 02 C0) を送信します。\n\n" +
+                "測距準備(99 mode=01) -> 測距コマンド(69 arg=02) -> 完了後復帰(99 mode=02) を送信します。\n\n" +
                     "【必須確認】\n" +
                     "・周囲に人や障害物がないことを確認しましたか？\n" +
                     "・レーザーが出ます。人の目や強い反射物に向けていないことを確認しましたか？"
             )
             .setPositiveButton("安全を確認して測距開始") { _, _ ->
                 awaitingMeasurement = true
-                measBadgeText.text = "測距中 (CMD 69 送信済 / 結果待機中)..."
+                sawActiveEdmUi = false
+                measBadgeText.text = "測距中 (CMD 99->69 送信済 / 結果待機中)..."
                 measBadgeText.background = roundedBox("#FEF3C7", "#FCD34D", 6)
                 measBadgeText.setTextColor(Color.parseColor("#92400E"))
                 client.startMeasure()
@@ -568,7 +579,7 @@ class MainActivity : Activity(), S5BluetoothClient.Listener {
 
         // 2. Angle & Distance Readout Card
         val statusCard = makeCard("#FFFFFF", "#CBD5E1")
-        statusCard.addView(makeSectionTitle("2. 現在角度・測距値 (64B状態フレーム)"))
+        statusCard.addView(makeSectionTitle("2. 現在角度・測距値 (SLIP復元 69B状態フレーム)"))
 
         curHaText = TextView(this).apply {
             text = "水平角 (HA): ---"
@@ -628,9 +639,9 @@ class MainActivity : Activity(), S5BluetoothClient.Listener {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(6) }
         }
-        val col1 = makeDistCell("距離 生値").also { distRawText = it.second }
+        val col1 = makeDistCell("距離 生値 (0.1mm)").also { distRawText = it.second }
         val col2 = makeDistCell("÷ 1000").also { distDiv1000Text = it.second }
-        val col3 = makeDistCell("÷ 10000").also { distDiv10000Text = it.second }
+        val col3 = makeDistCell("÷ 10000 (m)").also { distDiv10000Text = it.second }
         distGrid.addView(col1.first, weightParams(1f, marginEnd = dp(6)))
         distGrid.addView(col2.first, weightParams(1f, marginEnd = dp(6)))
         distGrid.addView(col3.first, weightParams(1f))
@@ -732,7 +743,7 @@ class MainActivity : Activity(), S5BluetoothClient.Listener {
             ).apply { bottomMargin = dp(6) }
         }
         showPeriodicCheck = CheckBox(this).apply {
-            text = "64B状態・8B周期等も表示"
+            text = "69B状態・Keepalive等も表示"
             isChecked = true
             textSize = 12.5f
             setOnCheckedChangeListener { _, checked ->

@@ -106,6 +106,13 @@ class S5BluetoothClient(private val appContext: Context) {
 
     private var keepaliveFuture: ScheduledFuture<*>? = null
     private var slewStopFuture: ScheduledFuture<*>? = null
+    private var measureTimeoutFuture: ScheduledFuture<*>? = null
+
+    @Volatile
+    private var awaitingMeasureResult: Boolean = false
+
+    @Volatile
+    private var sawActiveEdmDuringMeasure: Boolean = false
 
     private val ackLock = Any()
     private var pendingAckCmd: Int? = null
@@ -267,7 +274,7 @@ class S5BluetoothClient(private val appContext: Context) {
         // Chapter 4 notes a pause between handshake and initialization
         Thread.sleep(600L)
 
-        val initList = S5Protocol.INIT_COMMANDS
+        val initList = S5Protocol.buildInitCommands()
         initList.forEachIndexed { idx, cmd ->
             if (isDisconnecting.get()) return
             updatePhase(
@@ -280,6 +287,10 @@ class S5BluetoothClient(private val appContext: Context) {
                 expectedCmd = cmd.expectedCmd,
                 timeoutMs = 1_500L
             )
+            if (cmd.expectedCmd == 0xA0) {
+                // CMD A0 switches status frame angle scale from 1e-4 gon to 1e-6 gon
+                statusTracker.resetAngleBaseline()
+            }
             if (ack == null) {
                 logSystem("警告: CMD ${cmd.label} の ACK(80 00) がタイムアウトしました")
             } else if (!ack.isSuccess) {
@@ -391,7 +402,7 @@ class S5BluetoothClient(private val appContext: Context) {
     private fun handleStatusFrame(frame: ByteArray) {
         val snapshot = statusTracker.processStatusFrame(frame)
         val note = buildString {
-            append("状態64B seq=${snapshot.seq}")
+            append("状態69B seq=${snapshot.seq} st=%04X".format(Locale.US, snapshot.statusFlags))
             if (!snapshot.angleAccepted) {
                 append(" [角度飛び>=40M破棄]")
             }
@@ -405,10 +416,33 @@ class S5BluetoothClient(private val appContext: Context) {
             note = note,
             isPeriodicNoise = true
         )
+
+        if (awaitingMeasureResult) {
+            if ((snapshot.statusFlags and 0xFF00) == 0x0300) {
+                sawActiveEdmDuringMeasure = true
+            }
+            val finishedByEdmFlag = sawActiveEdmDuringMeasure &&
+                (snapshot.statusFlags and 0xFF00) != 0x0300
+            if (snapshot.measurementUpdated || finishedByEdmFlag) {
+                awaitingMeasureResult = false
+                sawActiveEdmDuringMeasure = false
+                measureTimeoutFuture?.cancel(false)
+                scheduleMeasureDoneMode02("測距結果受信")
+            }
+        }
+
         mainHandler.post { listener?.onStatusUpdated(snapshot) }
     }
 
     private fun handleDelimitedMessage(frame: ByteArray) {
+        if (frame.size == 2 &&
+            frame[0] == 0xFF.toByte() &&
+            frame[1] == S5Protocol.FRAME_DELIMITER
+        ) {
+            emitLog("RX", frame, "Keepaliveエコー (FF C0)", isPeriodicNoise = true)
+            return
+        }
+
         val ack = parseS5Ack(frame)
         if (ack != null) {
             val cmdHex = "%02X".format(Locale.US, ack.cmd)
@@ -551,7 +585,10 @@ class S5BluetoothClient(private val appContext: Context) {
     }
 
     /**
-     * Sends CMD 69 with arg 02 to start EDM measurement.
+     * Runs the capture-verified measurement sequence:
+     * 1) CMD 99 (01 01 02 01) + ACK
+     * 2) CMD 69 (02) + ACK
+     * 3) After status frame updates (or 5s fallback), CMD 99 (02 01 02 01) + ACK
      */
     fun startMeasure() {
         if (phase != ConnectionPhase.READY) {
@@ -561,10 +598,69 @@ class S5BluetoothClient(private val appContext: Context) {
         if (txExecutor.isShutdown) return
         txExecutor.execute {
             try {
-                sendRawFrame("TX MEAS-69", S5Protocol.MEASURE_COMMAND)
-                logSystem("測距開始 (CMD 69 arg=02) を送信しました — 結果待機中")
+                measureTimeoutFuture?.cancel(false)
+                val prepAck = sendAndWaitAck(
+                    tag = "TX MEAS-PREP-99",
+                    frame = S5Protocol.MEASURE_PREP_MODE_01,
+                    expectedCmd = 0x99,
+                    timeoutMs = 1_500L
+                )
+                if (prepAck == null || !prepAck.isSuccess) {
+                    logSystem("警告: 測距前準備 CMD 99(01) の ACK が正常応答しませんでした")
+                }
+                Thread.sleep(150L)
+
+                sawActiveEdmDuringMeasure = false
+                awaitingMeasureResult = true
+                measureTimeoutFuture = scheduler.schedule(
+                    {
+                        if (awaitingMeasureResult) {
+                            awaitingMeasureResult = false
+                            sawActiveEdmDuringMeasure = false
+                            scheduleMeasureDoneMode02("待機タイムアウト")
+                        }
+                    },
+                    5_000L,
+                    TimeUnit.MILLISECONDS
+                )
+
+                val measAck = sendAndWaitAck(
+                    tag = "TX MEAS-69",
+                    frame = S5Protocol.MEASURE_COMMAND,
+                    expectedCmd = 0x69,
+                    timeoutMs = 1_500L
+                )
+                if (measAck == null || !measAck.isSuccess) {
+                    logSystem("警告: 測距開始 CMD 69(02) の ACK が正常応答しませんでした")
+                } else {
+                    logSystem("測距開始 (CMD 99(01) -> CMD 69(02)) ACK受信 — 測距結果待機中")
+                }
             } catch (e: Exception) {
+                awaitingMeasureResult = false
+                sawActiveEdmDuringMeasure = false
+                measureTimeoutFuture?.cancel(false)
                 notifyError("測距コマンド送信失敗: ${e.message}")
+            }
+        }
+    }
+
+    private fun scheduleMeasureDoneMode02(reason: String) {
+        if (!isConnected() || isDisconnecting.get() || txExecutor.isShutdown) return
+        txExecutor.execute {
+            if (!isConnected() || isDisconnecting.get()) return@execute
+            try {
+                val doneAck = sendAndWaitAck(
+                    tag = "TX MEAS-DONE-99",
+                    frame = S5Protocol.MEASURE_DONE_MODE_02,
+                    expectedCmd = 0x99,
+                    timeoutMs = 1_500L
+                )
+                if (doneAck != null && doneAck.isSuccess) {
+                    logSystem("測距後処理 (CMD 99(02)) 完了 ($reason)")
+                } else {
+                    logSystem("警告: 測距後処理 CMD 99(02) の ACK がタイムアウトしました ($reason)")
+                }
+            } catch (_: Exception) {
             }
         }
     }
@@ -579,6 +675,9 @@ class S5BluetoothClient(private val appContext: Context) {
         if (!isDisconnecting.compareAndSet(false, true)) {
             return
         }
+        awaitingMeasureResult = false
+        sawActiveEdmDuringMeasure = false
+        measureTimeoutFuture?.cancel(false)
         slewStopFuture?.cancel(false)
         keepaliveFuture?.cancel(false)
 
