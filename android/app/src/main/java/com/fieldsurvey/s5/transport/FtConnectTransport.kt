@@ -16,7 +16,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
@@ -1031,29 +1030,24 @@ class FtConnectTransport(
         withDistance: Boolean,
         timeoutMs: Long,
         myObserveEpoch: Long
-    ): IpcResponse {
+    ): IpcResponse? {
         val ch = Channel<IpcResponse>(Channel.UNLIMITED)
         observeChannel = ch
         pendingResponses.remove(MSG_OBSERVE_RESPONSE)?.cancel()
         try {
             sendFireAndForget(what, null)
-            return withTimeout(timeoutMs) {
-                var lastPartial: IpcResponse? = null
+            var lastPartial: IpcResponse? = null
+            val timedResult = withTimeoutOrNull(timeoutMs) {
                 val startMs = System.currentTimeMillis()
                 while (true) {
                     val remaining = timeoutMs - (System.currentTimeMillis() - startMs)
                     if (remaining <= 0L) {
-                        lastPartial?.let { return@withTimeout it }
-                        throw TimeoutCancellationException("Observe response timeout")
+                        break
                     }
                     val waitSlice = if (lastPartial != null) minOf(remaining, 3500L) else remaining
-                    val msg = withTimeoutOrNull(waitSlice) { ch.receive() }
-                    if (msg == null) {
-                        lastPartial?.let { return@withTimeout it }
-                        throw TimeoutCancellationException("Observe response timeout")
-                    }
+                    val msg = withTimeoutOrNull(waitSlice) { ch.receive() } ?: break
                     if (observeEpoch.get() != myObserveEpoch || msg.data.getBoolean("aborted", false)) {
-                        return@withTimeout msg
+                        return@withTimeoutOrNull msg
                     }
                     val err = msg.data.getString("error_message")
                     val explicitReject =
@@ -1062,16 +1056,16 @@ class FtConnectTransport(
                     val sdVal = readDoubleCompat(msg.data, "observe_slant_distance")
                     val hasSd = sdVal.isFinite() && sdVal > 0.001
                     if (!withDistance || !err.isNullOrEmpty() || explicitReject || hasSd) {
-                        return@withTimeout msg
+                        return@withTimeoutOrNull msg
                     }
                     lastPartial = msg
                     emitJsonEvent("ft_log") {
                         put("message", "IPC OBSERVE 中間応答(SD未確定): ${summarizeBundle(msg.data)} -> 測距完了待機")
                     }
                 }
-                @Suppress("UNREACHABLE_CODE")
-                throw IllegalStateException("Unreachable")
+                lastPartial
             }
+            return timedResult ?: lastPartial
         } finally {
             if (observeChannel === ch) {
                 observeChannel = null
@@ -1116,27 +1110,25 @@ class FtConnectTransport(
                     throw CancellationException("観測を中止しました")
                 }
                 var ipcRes = try {
-                    awaitObserveShot(what, withDistance, timeoutMs, myObserveEpoch)
-                } catch (_: TimeoutCancellationException) {
-                    if (observeEpoch.get() != myObserveEpoch) {
-                        throw CancellationException("観測を中止しました")
-                    }
-                    emitJsonEvent("ft_log") {
-                        put("message", "IPC OBSERVE what=$what タイムアウト(${timeoutMs}ms) -> STOP後に1回再試行")
-                    }
-                    runCatching { requestRawIpc(MSG_OBSERVE_STOP, MSG_OBSERVE_STOP_RESPONSE, null, 600) }
-                    if (!withDistance) {
-                        throw IllegalStateException("FTConnect 測角応答タイムアウト")
-                    }
-                    retried = true
-                    kotlinx.coroutines.delay(200)
-                    if (observeEpoch.get() != myObserveEpoch) throw CancellationException("観測を中止しました")
-                    try {
-                        awaitObserveShot(what, withDistance, retryTimeoutMs, myObserveEpoch)
-                    } catch (_: TimeoutCancellationException) {
+                    awaitObserveShot(what, withDistance, timeoutMs, myObserveEpoch) ?: run {
+                        if (observeEpoch.get() != myObserveEpoch) {
+                            throw CancellationException("観測を中止しました")
+                        }
+                        emitJsonEvent("ft_log") {
+                            put("message", "IPC OBSERVE what=$what タイムアウト(${timeoutMs}ms) -> STOP後に1回再試行")
+                        }
                         runCatching { requestRawIpc(MSG_OBSERVE_STOP, MSG_OBSERVE_STOP_RESPONSE, null, 600) }
+                        if (!withDistance) {
+                            throw IllegalStateException("FTConnect 測角応答タイムアウト")
+                        }
+                        retried = true
+                        kotlinx.coroutines.delay(200)
                         if (observeEpoch.get() != myObserveEpoch) throw CancellationException("観測を中止しました")
-                        throw IllegalStateException("FTConnect 観測応答タイムアウト (視準・ターゲット・測距モードを確認してください)")
+                        awaitObserveShot(what, withDistance, retryTimeoutMs, myObserveEpoch) ?: run {
+                            runCatching { requestRawIpc(MSG_OBSERVE_STOP, MSG_OBSERVE_STOP_RESPONSE, null, 600) }
+                            if (observeEpoch.get() != myObserveEpoch) throw CancellationException("観測を中止しました")
+                            throw IllegalStateException("FTConnect 観測応答タイムアウト (視準・ターゲット・測距モードを確認してください)")
+                        }
                     }
                 } catch (_: CancellationException) {
                     throw CancellationException("観測を中止しました")
@@ -1163,11 +1155,13 @@ class FtConnectTransport(
                     kotlinx.coroutines.delay(180)
                     if (observeEpoch.get() != myObserveEpoch) throw CancellationException("観測を中止しました")
                     ipcRes = try {
-                        awaitObserveShot(what, withDistance, retryTimeoutMs, myObserveEpoch)
-                    } catch (_: TimeoutCancellationException) {
-                        runCatching { requestRawIpc(MSG_OBSERVE_STOP, MSG_OBSERVE_STOP_RESPONSE, null, 600) }
-                        if (observeEpoch.get() != myObserveEpoch) throw CancellationException("観測を中止しました")
-                        throw IllegalStateException("FTConnect 観測応答タイムアウト (視準・ターゲット・測距モードを確認してください)")
+                        awaitObserveShot(what, withDistance, retryTimeoutMs, myObserveEpoch) ?: run {
+                            runCatching { requestRawIpc(MSG_OBSERVE_STOP, MSG_OBSERVE_STOP_RESPONSE, null, 600) }
+                            if (observeEpoch.get() != myObserveEpoch) throw CancellationException("観測を中止しました")
+                            throw IllegalStateException("FTConnect 観測応答タイムアウト (視準・ターゲット・測距モードを確認してください)")
+                        }
+                    } catch (_: CancellationException) {
+                        throw CancellationException("観測を中止しました")
                     }
                     res = ipcRes.data
                     if (observeEpoch.get() != myObserveEpoch || res.getBoolean("aborted", false)) {
